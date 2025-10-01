@@ -1,0 +1,1180 @@
+#include <SPI.h>
+#include <Ethernet.h>
+#include <PZEM004Tv30.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include "ethernet_setup.h"
+#include <SD.h>
+#define ETH_CS 10
+EthernetServer server(80);
+
+// --- PZEM ---
+PZEM004Tv30 pzem2(&Serial1);
+PZEM004Tv30 pzem1(&Serial2);
+PZEM004Tv30 pzem3(&Serial3);
+
+// --- Relay ---
+#define RELAY1_PIN 6
+#define RELAY2_PIN 7
+bool relay1Status = false;
+bool relay2Status = false;
+int selectedHour;
+// Timer relay
+unsigned long relay1StartMillis = 0;
+unsigned long relay2StartMillis = 0;
+unsigned long relay1Duration = 0;  // dalam millis
+unsigned long relay2Duration = 0;  // dalam millis
+bool relay1TimerActive = false;
+bool relay2TimerActive = false;
+
+
+// --- Sensor Data ---
+float v1=0,i1=0,p1=0,e1=0,va1=0,pf1=0,freq1=0;
+float v2=0,i2=0,p2=0,e2=0,va2=0,pf2=0,freq2=0;
+float v3=0,i3=0,p3=0,e3=0,va3=0,pf3=0,freq3=0;
+
+unsigned long lastSensorMillis = 0;
+const unsigned long sensorInterval = 1000UL; // 1s
+
+#define T_CS 48     
+#define TFT_LED 46  
+TFT_eSPI tft = TFT_eSPI();
+XPT2046_Touchscreen ts(T_CS);
+#define TS_MINX 200
+#define TS_MAXX 3900
+#define TS_MINY 300
+#define TS_MAXY 3700
+
+// Tombol (UI)
+struct Btn { int x,y,w,h; };
+Btn btnMenuMon, btnMenuRelay, btnR1, btnR2, btnBack, btnMenuConfig, btnIPConfig, btnDF, btnTime, btnRelaySetting, btnRelay1Setting, btnRelay2Setting,btnStopRelay;
+
+// Halaman
+enum Page { MENU, MONITORING, RELAY, CONFIG, CONFIG_TIME,CONFIG_RELAY };
+Page currentPage = MENU;
+
+unsigned long lastUIRefresh = 0;
+const unsigned long uiInterval = 500UL;
+bool touchActive = false;
+unsigned long touchStartMillis = 0;
+const unsigned long touchDebounce = 60UL; 
+int currentSensor = 0; // 0=sensor1, 1=sensor2, 2=sensor3
+
+
+struct ClientState {
+  EthernetClient client;
+  String request;
+  unsigned long lastActivity;
+  bool inUse;
+} clientStates[4]; 
+
+// Forward declarations
+void setupServer();
+void processClients();
+void processClientState(ClientState &cs);
+void respondWithMainPage(ClientState &cs);
+void respondWithSensors(ClientState &cs);
+void respondWithRelayStatus(ClientState &cs);
+void processToggle(const String &path);
+void readSensorsOnce();
+void drawUI();
+void drawButton(Btn b,String txt,uint16_t c);
+void drawSensorFrame(int x,int y,int w,int h,String title,uint16_t col);
+void drawRelayButton(int x,int y,int w,int h,String label,bool state,uint16_t baseColor);
+void refreshMonitoringDisplay();
+void handleTouchNonBlocking();
+void handleRelaysFromTouch(int x,int y);
+void showIPConfig();
+void sendEditorHTML(EthernetClient &client, const String &filename);
+void handleWebEditor();
+void drawRelaySettingPage();
+
+void setup(){
+  Serial.begin(115200);
+  Serial1.begin(9600);
+  Serial2.begin(9600);
+  Serial3.begin(9600);
+
+  pinMode(RELAY1_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
+  digitalWrite(RELAY1_PIN, HIGH); 
+  digitalWrite(RELAY2_PIN, HIGH);
+  pinMode(ETH_CS, OUTPUT); digitalWrite(ETH_CS, HIGH);
+  pinMode(T_CS, OUTPUT);   digitalWrite(T_CS, HIGH);
+  initEthernet();  
+
+  server.begin();
+  Serial.print("✅ Web server aktif. IP: ");
+  Serial.println(Ethernet.localIP());
+  tft.init();
+  tft.setRotation(2);
+  pinMode(TFT_LED, OUTPUT);
+  digitalWrite(TFT_LED, HIGH);
+  ts.begin();
+
+  // init client states
+  for (int i=0;i<4;i++){
+    clientStates[i].inUse = false;
+    clientStates[i].request = "";
+  }
+
+  drawUI();
+}
+
+
+
+
+bool editorSedangAktif = false;
+
+String urlDecode(const String &input) {
+  String decoded = "";
+  char hex[3] = {0};
+  for (size_t i = 0; i < input.length(); i++) {
+    if (input[i] == '+') {
+      decoded += ' ';
+    } else if (input[i] == '%' && i + 2 < input.length()) {
+      hex[0] = input[i + 1];
+      hex[1] = input[i + 2];
+      decoded += (char)strtol(hex, nullptr, 16);
+      i += 2;
+    } else {
+      decoded += input[i];
+    }
+  }
+  return decoded;
+}
+
+void sendEditorHTML(EthernetClient &client, const String &filename) {
+  File file = SD.open(filename.c_str());
+  if (!file) {
+    client.println(F("HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"));
+    client.println(F("<h1>File tidak ditemukan: ")); client.println(filename); client.println(F("</h1>"));
+    return;
+  }
+  client.println(F("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"));
+  client.println(F("<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Edit File</title>"));
+  client.println(F("<style>textarea { width: 100%; height: 500px; }</style></head><body>"));
+  client.print(F("<form method='POST' action='/save?file=")); client.print(filename); client.println(F("'>"));
+  client.println(F("<textarea name='data'>"));
+  while (file.available()) client.write(file.read());
+  client.println(F("</textarea><br><input type='submit' value='Simpan'></form></body></html>"));
+  file.close();
+}
+
+void handleWebEditor() {
+  EthernetClient client = server.available();
+  if (!client) return;
+
+  editorSedangAktif = true;
+  Serial.println("[WebEditor] Client terhubung!");
+
+  String req = "", currentLine = "";
+  int contentLength = 0;
+
+  // --- Baca header HTTP ---
+  while (client.connected()) {
+    if (client.available()) {
+      char c = client.read();
+      req += c;
+      if (c == '\n') {
+        if (currentLine.length() == 0) break; // header selesai
+        if (currentLine.startsWith("Content-Length: "))
+          contentLength = currentLine.substring(16).toInt();
+        currentLine = "";
+      } else if (c != '\r') {
+        currentLine += c;
+      }
+    }
+  }
+
+  // --- Ambil path dari request ---
+  String path = "";
+  int space1 = req.indexOf(' ');
+  int space2 = req.indexOf(' ', space1 + 1);
+  if (space1 != -1 && space2 != -1)
+    path = req.substring(space1 + 1, space2);
+
+  // --- Routing ---
+  if (path == "/") {
+    // 🔹 Gunakan respondWithMainPage
+    ClientState cs;
+    cs.client = client;
+    respondWithMainPage(cs);
+  }
+  else if (path.startsWith("/edit")) {
+    String file = path.substring(path.indexOf("file=") + 5);
+    file.replace("%20", " ");
+    sendEditorHTML(client, file);
+  }
+  else if (path.startsWith("/save")) {
+    String file = path.substring(path.indexOf("file=") + 5);
+    file.replace("%20", " ");
+
+    if (SD.exists(file.c_str())) SD.remove(file.c_str());
+    File f = SD.open(file.c_str(), FILE_WRITE);
+    if (!f) { client.stop(); return; }
+
+    int remaining = contentLength;
+    bool foundData = false;
+    char hexBuf[3] = {0}, prevBuf[5] = {0};
+
+    while (remaining > 0 && client.connected()) {
+      int c = client.read();
+      if (c < 0) continue;
+      remaining--;
+
+      if (!foundData) {
+        memmove(prevBuf, prevBuf + 1, 4);
+        prevBuf[4] = (char)c;
+        if (strncmp(prevBuf, "data=", 5) == 0) foundData = true;
+        continue;
+      }
+
+      if (c == '+') f.write(' ');
+      else if (c == '%' && remaining >= 2) {
+        hexBuf[0] = (char)client.read(); remaining--;
+        hexBuf[1] = (char)client.read(); remaining--;
+        f.write((char)strtol(hexBuf, nullptr, 16));
+      } else {
+        f.write((char)c);
+      }
+    }
+
+    f.close();
+    Serial.println("[WebEditor] ✅ Data disimpan ke: " + file);
+
+    if (file.equalsIgnoreCase("CONFIG.txt")) {
+      Serial.println("[WebEditor] 🔄 Re-inisialisasi Ethernet...");
+      initEthernet(); // pastikan fungsi ini ada
+    }
+
+    client.println(F("HTTP/1.1 303 See Other\r\nLocation: /\r\n\r\n"));
+  }
+  else {
+    client.println("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\r\n404 - Not Found");
+  }
+
+  delay(100);
+  client.stop();
+  editorSedangAktif = false;
+  Serial.println("[WebEditor] Koneksi ditutup.");
+}
+
+// ----------------- SENSORS -----------------
+void readSensorsOnce(){
+  switch(currentSensor){
+    case 0: {
+      float v = pzem1.voltage();
+      float i = pzem1.current();
+      float p = pzem1.power();
+      float f = pzem1.frequency();
+      float deltaE = p / 3600.0; // energi per detik
+
+      v1 = (!isnan(v) && v < 500.0) ? v : 0;
+      i1 = (!isnan(i) && i < 100.0) ? i : 0;
+      p1 = (!isnan(p) && p < 50000.0) ? p : 0;
+      e1 += (deltaE > 0 && deltaE < 1000.0) ? deltaE : 0; // validasi energi
+      va1 = v1 * i1;
+      pf1 = (va1 != 0) ? p1 / va1 : 0;
+      freq1 = (!isnan(f) && f < 100.0) ? f : 0;
+    } break;
+
+    case 1: {
+      float v = pzem2.voltage();
+      float i = pzem2.current();
+      float p = pzem2.power();
+      float f = pzem2.frequency();
+      float deltaE = p / 3600.0;
+
+      v2 = (!isnan(v) && v < 500.0) ? v : 0;
+      i2 = (!isnan(i) && i < 100.0) ? i : 0;
+      p2 = (!isnan(p) && p < 50000.0) ? p : 0;
+      e2 += (deltaE > 0 && deltaE < 1000.0) ? deltaE : 0;
+      va2 = v2 * i2;
+      pf2 = (va2 != 0) ? p2 / va2 : 0;
+      freq2 = (!isnan(f) && f < 100.0) ? f : 0;
+    } break;
+
+    case 2: {
+      float v = pzem3.voltage();
+      float i = pzem3.current();
+      float p = pzem3.power();
+      float f = pzem3.frequency();
+      float deltaE = p / 3600.0;
+
+      v3 = (!isnan(v) && v < 500.0) ? v : 0;
+      i3 = (!isnan(i) && i < 100.0) ? i : 0;
+      p3 = (!isnan(p) && p < 50000.0) ? p : 0;
+      e3 += (deltaE > 0 && deltaE < 1000.0) ? deltaE : 0;
+      va3 = v3 * i3;
+      pf3 = (va3 != 0) ? p3 / va3 : 0;
+      freq3 = (!isnan(f) && f < 100.0) ? f : 0;
+    } break;
+  }
+
+  // gilir sensor berikutnya
+  currentSensor++;
+  if(currentSensor > 2) currentSensor = 0;
+}
+
+void processClients() {
+  unsigned long now = millis();
+  for (int i=0;i<4;i++){
+    if (clientStates[i].inUse) {
+      if (!clientStates[i].client.connected()) {
+        clientStates[i].client.stop();
+        clientStates[i].inUse = false;
+        clientStates[i].request = "";
+        continue;
+      }
+
+      while (clientStates[i].client.available()) {
+        char c = clientStates[i].client.read();
+        clientStates[i].request += c;
+        clientStates[i].lastActivity = now;
+        if (clientStates[i].request.length() > 4096) {
+          clientStates[i].request = clientStates[i].request.substring(0,4096);
+        }
+      }
+      if (clientStates[i].request.indexOf("\r\n\r\n") >= 0) {
+        processClientState(clientStates[i]);
+        clientStates[i].client.stop();
+        clientStates[i].inUse = false;
+        clientStates[i].request = "";
+        continue;
+      }
+      // timeout inactive clients after 5s
+      if (now - clientStates[i].lastActivity > 5000UL) {
+        clientStates[i].client.stop();
+        clientStates[i].inUse = false;
+        clientStates[i].request = "";
+        continue;
+      }
+    }
+  }
+}
+
+void processClientState(ClientState &cs) {
+  String req = cs.request;
+  // simple request line parse
+  int idx = req.indexOf('\n');
+  if (idx < 0) idx = req.indexOf('\r');
+  String line = (idx>0) ? req.substring(0, idx) : req;
+  line.trim();
+  if (line.indexOf("GET /sensors") >= 0) {
+    respondWithSensors(cs);
+    return;
+  }
+  if (line.indexOf("GET /relaystatus") >= 0) {
+    respondWithRelayStatus(cs);
+    return;
+  }
+  if (line.indexOf("GET /R1TOGGLE") >= 0 || line.indexOf("GET /R2TOGGLE") >= 0) {
+    processToggle(line);
+    respondWithRelayStatus(cs); 
+    return;
+  }
+  respondWithMainPage(cs);
+}
+
+void processToggle(const String &line) {
+  if (line.indexOf("GET /R1TOGGLE") >= 0) {
+    relay1Status = !relay1Status;
+    digitalWrite(RELAY1_PIN, relay1Status ? LOW : HIGH);
+  }
+  if (line.indexOf("GET /R2TOGGLE") >= 0) {
+    relay2Status = !relay2Status;
+    digitalWrite(RELAY2_PIN, relay2Status ? LOW : HIGH);
+  }
+
+  if (currentPage == RELAY) {
+    drawUI();
+  }
+}
+
+
+void respondWithSensors(ClientState &cs) {
+  String json = String("{\"v1\":") + v1 +
+                ",\"i1\":" + i1 +
+                ",\"p1\":" + p1 +
+                ",\"va1\":" + va1 +
+                ",\"pf1\":" + pf1 +
+                ",\"f1\":" + freq1 +
+                ",\"e1\":" + e1 +
+                ",\"v2\":" + v2 +
+                ",\"i2\":" + i2 +
+                ",\"p2\":" + p2 +
+                ",\"va2\":" + va2 +
+                ",\"pf2\":" + pf2 +
+                ",\"f2\":" + freq2 +
+                ",\"e2\":" + e2 +
+                ",\"v3\":" + v3 +
+                ",\"i3\":" + i3 +
+                ",\"p3\":" + p3 +
+                ",\"va3\":" + va3 +
+                ",\"pf3\":" + pf3 +
+                ",\"f3\":" + freq3 +
+                ",\"e3\":" + e3 +
+                "}";
+  cs.client.println("HTTP/1.1 200 OK");
+  cs.client.println("Content-Type: application/json");
+  cs.client.println("Connection: close");
+  cs.client.println();
+  cs.client.print(json);
+}
+
+void respondWithRelayStatus(ClientState &cs) {
+  String relayJson = String("{\"r1\":") + (relay1Status? "true":"false") + ",\"r2\":" + (relay2Status? "true":"false") + "}";
+  cs.client.println("HTTP/1.1 200 OK");
+  cs.client.println("Content-Type: application/json");
+  cs.client.println("Connection: close");
+  cs.client.println();
+  cs.client.print(relayJson);
+}
+void respondWithMainPage(ClientState &cs) {
+  cs.client.println("HTTP/1.1 200 OK");
+  cs.client.println("Content-Type: text/html");
+  cs.client.println("Connection: close");
+  cs.client.println();
+  cs.client.println("<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Industrial PZEM Monitor</title>");
+  cs.client.println("<style>");
+  cs.client.println("body {font-family:Arial, Helvetica, sans-serif; background:#121212; color:#eee; margin:20px;}");
+  cs.client.println("h2 {font-size:28px; color:#ffcc00;}");
+  cs.client.println(".container {display:flex; gap:20px; flex-wrap:wrap;}");
+  cs.client.println(".card {background:#1f1f1f; border-radius:10px; padding:20px; flex:1; min-width:250px;}");
+  cs.client.println("table {width:100%; border-collapse:collapse;} th, td {padding:8px; text-align:center; border-bottom:1px solid #444;}");
+  cs.client.println(".toggle {padding:10px 18px; font-size:16px; border-radius:6px; cursor:pointer; margin-top:10px;}");
+  cs.client.println(".on {background-color:#28a745; color:#fff;} .off {background-color:#dc3545; color:#fff;}");
+  cs.client.println(".cfgbtn {padding:6px 12px; font-size:14px; margin:4px; border-radius:6px; cursor:pointer; background:#007bff; color:#fff;}");
+  cs.client.println("</style>");
+  cs.client.println("<script>");
+  cs.client.println("async function updateData(){");
+  cs.client.println("  const sensorData = await fetch('/sensors').then(r=>r.json());");
+  for (int s=1; s<=3; s++) {
+    cs.client.println("  document.getElementById('v"+String(s)+"').innerText = sensorData.v"+s+".toFixed(2);");
+    cs.client.println("  document.getElementById('i"+String(s)+"').innerText = sensorData.i"+s+".toFixed(2);");
+    cs.client.println("  document.getElementById('p"+String(s)+"').innerText = sensorData.p"+s+".toFixed(2);");
+    cs.client.println("  document.getElementById('va"+String(s)+"').innerText = sensorData.va"+s+".toFixed(2);");
+    cs.client.println("  document.getElementById('pf"+String(s)+"').innerText = sensorData.pf"+s+".toFixed(2);");
+    cs.client.println("  document.getElementById('f"+String(s)+"').innerText = sensorData.f"+s+".toFixed(2);");
+    cs.client.println("  document.getElementById('e"+String(s)+"').innerText = sensorData.e"+s+".toFixed(4);");
+  }
+  cs.client.println("  const relayData = await fetch('/relaystatus').then(r=>r.json());");
+  cs.client.println("  document.getElementById('R1Btn').className='toggle '+(relayData.r1?'on':'off');");
+  cs.client.println("  document.getElementById('R1Btn').innerText='Relay 1 '+(relayData.r1?'ON':'OFF');");
+  cs.client.println("  document.getElementById('R2Btn').className='toggle '+(relayData.r2?'on':'off');");
+  cs.client.println("  document.getElementById('R2Btn').innerText='Relay 2 '+(relayData.r2?'ON':'OFF');");
+  cs.client.println("}");
+  cs.client.println("setInterval(updateData,2000);");
+  cs.client.println("function toggleRelay(num){ fetch('/R'+num+'TOGGLE'); updateData(); }");
+  cs.client.println("</script></head><body>");
+
+  // Header
+  cs.client.println("<h2 style='text-align:center; margin:0 0 20px;'>Industrial PZEM Monitoring</h2>");
+
+  // Tombol konfigurasi
+  cs.client.println("<div style='text-align:center; margin-bottom:20px;'>");
+  cs.client.println("<button class='cfgbtn' onclick=\"location.href='/edit?file=CONFIG.txt'\">CONFIG.txt</button>");
+  cs.client.println("<button class='cfgbtn' onclick=\"location.href='/edit?file=CFS.txt'\">CFS.txt</button>");
+  cs.client.println("<button class='cfgbtn' onclick=\"location.href='/edit?file=NIP.txt'\">NIP.txt</button>");
+  cs.client.println("<button class='cfgbtn' onclick=\"location.href='/edit?file=RUANGAN.txt'\">RUANGAN.txt</button>");
+  cs.client.println("<button class='cfgbtn' onclick=\"location.href='/edit?file=TIME.txt'\">TIME.txt</button>");
+  cs.client.println("<button class='cfgbtn' onclick=\"location.href='/edit?file=INTERV.csv'\">INTERV.csv</button>");
+  cs.client.println("</div>");
+
+  // Container sensor
+  cs.client.println("<div class='container'>");
+  for (int s=1; s<=3; s++){
+    cs.client.println("<div class='card'><h3>Sensor "+String(s)+"</h3>");
+    cs.client.println("<table><tr><th>V (V)</th><th>I (A)</th><th>P (W)</th><th>VA (VA)</th><th>PF</th><th>Freq (Hz)</th><th>Energy (kWh)</th></tr>");
+    cs.client.println("<tr>");
+    cs.client.println(String("<td id='v")+s+"'>0</td>");
+    cs.client.println(String("<td id='i")+s+"'>0</td>");
+    cs.client.println(String("<td id='p")+s+"'>0</td>");
+    cs.client.println(String("<td id='va")+s+"'>0</td>");
+    cs.client.println(String("<td id='pf")+s+"'>0</td>");
+    cs.client.println(String("<td id='f")+s+"'>0</td>");
+    cs.client.println(String("<td id='e")+s+"'>0</td>");
+    cs.client.println("</tr></table>");
+
+    if (s == 1) {
+      cs.client.println("<button id='R1Btn' class='toggle "+String(relay1Status?"on":"off")+"' onclick='toggleRelay(1)'>Relay 1 "+String(relay1Status?"ON":"OFF")+"</button>");
+    }
+    if (s == 2) {
+      cs.client.println("<button id='R2Btn' class='toggle "+String(relay2Status?"on":"off")+"' onclick='toggleRelay(2)'>Relay 2 "+String(relay2Status?"ON":"OFF")+"</button>");
+    }
+
+    cs.client.println("</div>");
+  }
+
+  cs.client.println("</div></body></html>");
+}
+
+// --- Warna custom versi PEKAT ---
+#define COLOR_BG         tft.color565(40, 70, 110)     // biru gelap
+#define COLOR_HEADER     tft.color565(0, 150, 150)     // teal pekat
+#define COLOR_BTN_MON    tft.color565(40, 120, 200)    // biru pekat
+#define COLOR_BTN_RELAY  tft.color565(220, 120, 40)    // oranye pekat
+#define COLOR_BTN_CONFIG tft.color565(50, 160, 50)     // hijau pekat
+#define COLOR_BTN_YELLOW tft.color565(220, 180, 40)    // kuning pekat
+#define COLOR_SENSOR1    tft.color565(0, 180, 180)     // cyan pekat
+#define COLOR_SENSOR2    tft.color565(0, 160, 60)      // hijau tua
+#define COLOR_SENSOR3    tft.color565(220, 160, 40)    // kuning tua
+#define COLOR_RELAY_BASE tft.color565(60, 60, 160)     // biru tua
+#define COLOR_ON         tft.color565(0, 200, 0)       // hijau ON pekat
+#define COLOR_OFF        tft.color565(200, 40, 40)     // merah OFF pekat
+
+Btn btnHours[15]; // 14 jam + "Tidak Setting"
+bool manualMode = true;
+bool relayTimerActive = false;
+// int selectedHour = 0;      // 0 = Manual
+unsigned long timerStart = 0;
+unsigned long timerDuration = 0;
+bool relaySettingConfirmed = false;  // relay hanya bisa nyala setelah OK
+unsigned long relayTimerStart = 0;
+
+// Tombol OK untuk simpan setting
+Btn btnOK, btnOKrelay ;
+
+void drawUI(){
+  tft.fillScreen(COLOR_BG);
+  tft.fillRect(0,0,tft.width(),40,COLOR_HEADER);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, COLOR_HEADER);
+  
+  switch(currentPage){
+    case MENU: tft.drawString("MAIN MENU",tft.width()/2,20,4); break;
+    case MONITORING: tft.drawString(" MONITORING",tft.width()/2,20,4); break;
+    case RELAY: tft.drawString("RELAY CONTROL",tft.width()/2,20,4); break;
+    case CONFIG: tft.drawString("CONFIGURATION",tft.width()/2,20,4); break;
+  }
+
+  if(currentPage==MENU){
+    btnMenuMon = {40, 80, tft.width()-80, 60};
+    btnMenuRelay = {40, 160, tft.width()-80, 60};
+    btnMenuConfig = {40, 240, tft.width()-80, 60};
+    drawButton(btnMenuMon,"Monitoring",COLOR_BTN_MON);
+    drawButton(btnMenuRelay,"Manual Control",COLOR_BTN_RELAY);
+    drawButton(btnMenuConfig,"Configuration",COLOR_BTN_CONFIG);
+  }
+  else if(currentPage==MONITORING){
+    int cardW=tft.width()-20, cardH=95, baseY=60;
+    drawSensorFrame(10, baseY, cardW, cardH, "Sensor 1", COLOR_SENSOR1);
+    drawSensorFrame(10, baseY+cardH+15, cardW, cardH, "Sensor 2", COLOR_SENSOR2);
+    drawSensorFrame(10, baseY+2*(cardH+15), cardW, cardH, "Sensor 3", COLOR_SENSOR3);
+    btnBack={10, tft.height()-40, 100,30};
+    drawButton(btnBack,"Back",TFT_RED);
+    refreshMonitoringDisplay();
+  }
+  else if(currentPage==RELAY){
+    int relayW=(tft.width()-45)/2, relayH=80, baseY=80;
+    drawRelayButton(15, baseY, relayW, relayH, "Relay 1", relay1Status, COLOR_RELAY_BASE); btnR1={15, baseY, relayW, relayH};
+    drawRelayButton(30+relayW, baseY, relayW, relayH, "Relay 2", relay2Status, COLOR_RELAY_BASE); btnR2={30+relayW, baseY, relayW, relayH};
+    btnBack={10, tft.height()-40, 100,30};
+    drawButton(btnBack,"Back",TFT_RED);
+  }
+  else if(currentPage==CONFIG){
+      btnIPConfig={40,100,tft.width()-80,60};
+      btnDF={40,180,tft.width()-80,60};  // tombol DF
+      btnTime={40,260,tft.width()-80,60}; 
+
+      // Tombol Relay Setting baru
+      btnRelaySetting = {40, 260 + 60 + 20, tft.width()-80, 60}; // posisi di bawah btnTime
+
+      btnBack={10,tft.height()-40,100,30};
+
+      drawButton(btnIPConfig,"IP Setting",COLOR_BTN_YELLOW);
+      drawButton(btnTime,"Setting Time",TFT_BLUE);
+      drawButton(btnRelaySetting,"Relay Setting",COLOR_BTN_RELAY); // tombol baru
+      drawButton(btnDF,"DF",COLOR_BTN_CONFIG);
+      drawButton(btnBack,"Back",TFT_RED);
+  }
+
+  }
+
+
+void drawRelayButton(int x,int y,int w,int h,String label,bool state,uint16_t baseColor){
+  uint16_t accent=state?COLOR_ON:COLOR_OFF;
+  tft.fillRoundRect(x,y,w,h,10,baseColor);
+  tft.drawRoundRect(x,y,w,h,10,TFT_WHITE);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE,baseColor);
+  tft.drawString(label,x+w/2,y+20,2);
+  tft.setTextColor(accent,baseColor);
+  tft.drawString(state?"ON":"OFF",x+w/2,y+h/2+10,4);
+}
+void drawSensorFrame(int x,int y,int w,int h,String title,uint16_t col){
+  tft.fillRoundRect(x,y,w,h,8,col);          // background kotak sensor cerah
+  tft.drawRoundRect(x,y,w,h,8,TFT_WHITE);   // border
+  int headH=20;
+  tft.fillRoundRect(x+2,y+2,w-4,headH,6,TFT_WHITE); // header putih
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_BLACK,col);          // teks header hitam
+  tft.drawString(title,x+w/2,y+headH/2,2);
+}
+
+void refreshMonitoringDisplay() {
+  int cardW = tft.width() - 20, cardH = 95, baseY = 60;
+  tft.setTextDatum(TL_DATUM);
+
+  // -------- Sensor 1 --------
+  tft.setTextColor(TFT_BLACK, COLOR_SENSOR1); // teks hitam, bg cerah
+  tft.setTextPadding(80);
+  tft.drawString("V: " + String(v1,1) + "V", 20, baseY+28, 2);
+  tft.drawString("P: " + String(p1,1) + "W", 20, baseY+28+18, 2);
+  tft.drawString("PF: " + String(pf1,2), 20, baseY+28+36, 2);
+  tft.setTextPadding(80);
+  tft.drawString("I: " + String(i1,2) + "A", 20+cardW/2, baseY+28, 2);
+  tft.drawString("VA: " + String(va1,1), 20+cardW/2, baseY+28+18, 2);
+  tft.drawString("F: " + String(freq1,1) + "Hz", 20+cardW/2, baseY+28+36, 2);
+
+  // -------- Sensor 2 --------
+  int y2 = baseY + cardH + 15;
+  tft.setTextColor(TFT_BLACK, COLOR_SENSOR2);
+  tft.setTextPadding(80);
+  tft.drawString("V: " + String(v2,1) + "V", 20, y2+28, 2);
+  tft.drawString("P: " + String(p2,1) + "W", 20, y2+28+18, 2);
+  tft.drawString("PF: " + String(pf2,2), 20, y2+28+36, 2);
+  tft.setTextPadding(80);
+  tft.drawString("I: " + String(i2,2) + "A", 20+cardW/2, y2+28, 2);
+  tft.drawString("VA: " + String(va2,1), 20+cardW/2, y2+28+18, 2);
+  tft.drawString("F: " + String(freq2,1) + "Hz", 20+cardW/2, y2+28+36, 2);
+
+  // -------- Sensor 3 --------
+  int y3 = baseY + 2*(cardH + 15);
+  tft.setTextColor(TFT_BLACK, COLOR_SENSOR3);
+  tft.setTextPadding(80);
+  tft.drawString("V: " + String(v3,1) + "V", 20, y3+28, 2);
+  tft.drawString("P: " + String(p3,1) + "W", 20, y3+28+18, 2);
+  tft.drawString("PF: " + String(pf3,2), 20, y3+28+36, 2);
+  tft.setTextPadding(80);
+  tft.drawString("I: " + String(i3,2) + "A", 20+cardW/2, y3+28, 2);
+  tft.drawString("VA: " + String(va3,1), 20+cardW/2, y3+28+18, 2);
+  tft.drawString("F: " + String(freq3,1) + "Hz", 20+cardW/2, y3+28+36, 2);
+}
+
+void drawButton(Btn b,String txt,uint16_t c){
+  tft.fillRoundRect(b.x,b.y,b.w,b.h,8,c);
+  tft.drawRoundRect(b.x,b.y,b.w,b.h,8,TFT_WHITE);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE,c);
+  tft.drawString(txt,b.x+b.w/2,b.y+b.h/2,2);
+}
+void handleTouchNonBlocking(){
+  if (ts.touched()) {
+    TS_Point p = ts.getPoint();
+    int x = map(p.x, TS_MINX, TS_MAXX, tft.width(),0);
+    int y = map(p.y, TS_MAXY, TS_MINY, tft.height(),0);
+
+    tft.fillCircle(x, y, 6, TFT_RED);
+
+    unsigned long now = millis();
+    if (!touchActive) {
+      touchActive = true;
+      touchStartMillis = now;
+    } else {
+      if (now - touchStartMillis >= touchDebounce) {
+        handleRelaysFromTouch(x,y);
+        touchStartMillis = now + 1000; 
+      }
+    }
+  } else {
+    touchActive = false;
+  }
+}
+
+bool relayPageInitialized = false;
+bool canPressOK = false;
+void updateRelayButtonsVisual() {
+    // Update tombol relay
+    drawRelayButton(btnRelay1Setting.x, btnRelay1Setting.y, btnRelay1Setting.w, btnRelay1Setting.h, "Relay 1", relay1Status, COLOR_RELAY_BASE);
+    drawRelayButton(btnRelay2Setting.x, btnRelay2Setting.y, btnRelay2Setting.w, btnRelay2Setting.h, "Relay 2", relay2Status, COLOR_RELAY_BASE);
+
+    // Update tombol OK → aktif jika salah satu relay ON
+    canPressOK = relay1Status || relay2Status;
+    drawButton(btnOKrelay, "OK", canPressOK ? COLOR_BTN_CONFIG : TFT_DARKGREY);
+}
+
+void drawRelaySettingPage() {
+    tft.fillScreen(tft.color565(30,30,40)); // background gelap
+
+    if (!relayPageInitialized) {
+        relay1Status = digitalRead(RELAY1_PIN) == LOW;
+        relay2Status = digitalRead(RELAY2_PIN) == LOW;
+        relayPageInitialized = true;
+    }
+
+    // Hitung OK bisa ditekan sebelum menggambar tombol
+    canPressOK = relay1Status || relay2Status;
+
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_WHITE);
+    tft.drawString("Relay Setting", tft.width()/2, 20, 4);
+
+    int btnW = tft.width() - 80;
+    int btnH = 60;
+    int startY = 80;
+    int spacing = 20;
+
+    btnRelay1Setting = {40, startY, btnW, btnH};
+    btnRelay2Setting = {40, startY + btnH + spacing, btnW, btnH};
+
+    int okW = 100, okH = 40;
+    btnOKrelay = {tft.width() - okW - 10, tft.height() - okH - 10, okW, okH};
+
+    // STOP pindah ke posisi Back lama
+    int stopW = 100, stopH = 30;
+    btnStopRelay = {10, tft.height()-40, stopW, stopH};
+
+    // **Gambar semua tombol tanpa Back**
+    drawRelayButton(btnRelay1Setting.x, btnRelay1Setting.y, btnRelay1Setting.w, btnRelay1Setting.h, "Relay 1", relay1Status, COLOR_RELAY_BASE);
+    drawRelayButton(btnRelay2Setting.x, btnRelay2Setting.y, btnRelay2Setting.w, btnRelay2Setting.h, "Relay 2", relay2Status, COLOR_RELAY_BASE);
+
+    drawButton(btnOKrelay, "OK", canPressOK ? COLOR_BTN_CONFIG : TFT_DARKGREY);
+    drawButton(btnStopRelay, "STOP", TFT_RED);
+
+    // --- Tampilkan perhitungan millis / timer ---
+    if(relaySettingConfirmed){
+        unsigned long elapsed = (millis() - relayTimerStart) / 1000; // dalam detik
+        String timerText = "Timer: " + String(elapsed) + " s";
+        tft.setTextDatum(TL_DATUM); // top-left
+        tft.setTextColor(TFT_YELLOW, tft.color565(30,30,40)); // teks kuning dengan bg
+        tft.drawString(timerText, 40, btnRelay2Setting.y + btnRelay2Setting.h + 10, 2);
+    }
+}
+
+
+
+
+void drawTimeConfigPage() {
+    tft.fillScreen(tft.color565(30,30,40)); 
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_WHITE);
+    tft.drawString("Setting Waktu Relay", tft.width()/2, 20, 4);
+
+    int btnH = 40, spacing = 8;
+    int colX[2] = {40, tft.width()/2 + 10};
+    int startY = 50;
+
+    for(int i=0;i<14;i++){
+        int col = i/7;
+        int row = i%7;
+        int y = startY + row*(btnH + spacing);
+        String label = String(i+1) + " jam";
+        uint16_t color = tft.color565(0,180+i*5,200-i*5);
+        btnHours[i] = {colX[col], y, tft.width()/2 - 60, btnH};
+        drawButton(btnHours[i], label, (selectedHour==i+1&&!manualMode)?COLOR_BTN_YELLOW:color);
+    }
+
+    // Tombol Manual
+    btnHours[14] = {40, startY + 7*(btnH + spacing), tft.width()-80, btnH};
+    drawButton(btnHours[14], "Manual", manualMode?tft.color565(150,0,150):TFT_BLUE);
+    int okW = 100;
+    int okH = 40;
+    // Tombol OK
+    btnOK = {tft.width() - okW - 10, tft.height() - okH - 10, okW, okH};
+    drawButton(btnOK, "OK", COLOR_BTN_CONFIG);
+
+    // Tombol Back
+    btnBack = {10, tft.height()-50, 120, 40};
+    drawButton(btnBack,"← Back", tft.color565(50,130,220));
+}
+
+
+
+void handleRelaysFromTouch(int x, int y){
+  tft.fillCircle(x, y, 6, TFT_RED);
+
+  switch(currentPage){
+
+    // ================= MENU =================
+    case MENU:
+      if(x>=btnMenuMon.x && x<=btnMenuMon.x+btnMenuMon.w &&
+         y>=btnMenuMon.y && y<=btnMenuMon.y+btnMenuMon.h){
+        currentPage = MONITORING; drawUI(); return;
+      }
+      if(x>=btnMenuRelay.x && x<=btnMenuRelay.x+btnMenuRelay.w &&
+         y>=btnMenuRelay.y && y<=btnMenuRelay.y+btnMenuRelay.h){
+        currentPage = RELAY; drawUI(); return;
+      }
+      if(x>=btnMenuConfig.x && x<=btnMenuConfig.x+btnMenuConfig.w &&
+         y>=btnMenuConfig.y && y<=btnMenuConfig.y+btnMenuConfig.h){
+        currentPage = CONFIG; drawUI(); return;
+      }
+      break;
+
+    // ================= RELAY MANUAL =================
+  case RELAY:
+      if(!manualMode){
+          drawRelaySettingPage(); 
+          return; 
+      }
+
+      // Tombol Relay 1 (manual toggle)
+      if(x>=btnR1.x && x<=btnR1.x+btnR1.w &&
+        y>=btnR1.y && y<=btnR1.y+btnR1.h){
+          relay1Status = !relay1Status;
+          digitalWrite(RELAY1_PIN, relay1Status ? LOW : HIGH);
+          drawUI(); 
+          return;
+      }
+
+      // Tombol Relay 2 (manual toggle)
+      if(x>=btnR2.x && x<=btnR2.x+btnR2.w &&
+        y>=btnR2.y && y<=btnR2.y+btnR2.h){
+          relay2Status = !relay2Status;
+          digitalWrite(RELAY2_PIN, relay2Status ? LOW : HIGH);
+          drawUI(); 
+          return;
+      }
+
+      // Tombol Back
+      if(x>=btnBack.x && x<=btnBack.x+btnBack.w &&
+        y>=btnBack.y && y<=btnBack.y+btnBack.h){
+          currentPage = MENU;
+          drawUI(); 
+          return;
+      }
+
+
+    // ================= MONITORING =================
+    case MONITORING:
+      if(x>=btnBack.x && x<=btnBack.x+btnBack.w && y>=btnBack.y && y<=btnBack.y+btnBack.h){
+        currentPage = MENU; drawUI(); return;
+      }
+      break;
+
+    // ================= CONFIG =================
+    case CONFIG:
+      if(x>=btnIPConfig.x && x<=btnIPConfig.x+btnIPConfig.w && y>=btnIPConfig.y && y<=btnIPConfig.y+btnIPConfig.h){
+        showIPConfig(); return;
+      }
+      if(x>=btnDF.x && x<=btnDF.x+btnDF.w && y>=btnDF.y && y<=btnDF.y+btnDF.h){
+        showDFInfo(); return;
+      } 
+      if(x>=btnTime.x && x<=btnTime.x+btnTime.w && y>=btnTime.y && y<=btnTime.y+btnTime.h){
+        currentPage = CONFIG_TIME;
+        drawTimeConfigPage();
+        return;
+      }
+      if(x>=btnBack.x && x<=btnBack.x+btnBack.w && y>=btnBack.y && y<=btnBack.y+btnBack.h){
+        currentPage = MENU; drawUI(); return;
+      }
+      break;
+
+    // ================= CONFIG TIME =================
+    case CONFIG_TIME:
+      // Tombol jam 1-14
+      for(int i=0; i<14; i++){
+        if(x>=btnHours[i].x && x<=btnHours[i].x+btnHours[i].w &&
+           y>=btnHours[i].y && y<=btnHours[i].y+btnHours[i].h){
+          selectedHour = i+1;   // pilih jam
+          manualMode = false;   // matikan manual
+          drawTimeConfigPage(); 
+          return;
+        }
+      }
+
+      // Tombol Manual
+      if(x>=btnHours[14].x && x<=btnHours[14].x+btnHours[14].w &&
+         y>=btnHours[14].y && y<=btnHours[14].y+btnHours[14].h){
+        manualMode = true;
+        selectedHour = 0;
+        drawTimeConfigPage();  
+        return;
+      }
+
+      // Tombol OK → masuk CONFIG_RELAY
+      if(x>=btnOK.x && x<=btnOK.x+btnOK.w && y>=btnOK.y && y<=btnOK.y+btnOK.h){
+        currentPage = CONFIG_RELAY;
+        relaySettingConfirmed = false;  // reset
+        // relay1Status = false;
+        // relay2Status = false;
+        drawRelaySettingPage();
+        return;
+      }
+
+      // Tombol Back
+      if(x>=btnBack.x && x<=btnBack.x+btnBack.w && y>=btnBack.y && y<=btnBack.y+btnBack.h){
+        currentPage = CONFIG; drawUI(); return;
+      }
+      break;
+
+// ================= CONFIG RELAY =================
+case CONFIG_RELAY:
+
+    // Tombol Relay 1 toggle
+    if(x >= btnRelay1Setting.x && x <= btnRelay1Setting.x + btnRelay1Setting.w &&
+       y >= btnRelay1Setting.y && y <= btnRelay1Setting.y + btnRelay1Setting.h){
+        relay1Status = !relay1Status;
+        updateRelayButtonsVisual();          // update tampilan
+        canPressOK = relay1Status || relay2Status; // update status OK
+        return;
+    }
+
+    // Tombol Relay 2 toggle
+    if(x >= btnRelay2Setting.x && x <= btnRelay2Setting.x + btnRelay2Setting.w &&
+       y >= btnRelay2Setting.y && y <= btnRelay2Setting.y + btnRelay2Setting.h){
+        relay2Status = !relay2Status;
+        updateRelayButtonsVisual();          
+        canPressOK = relay1Status || relay2Status; // update status OK
+        return;
+    }
+
+    // Tombol OK → hanya bisa ditekan jika salah satu relay aktif
+    if(x >= btnOKrelay.x && x <= btnOKrelay.x + btnOKrelay.w &&
+       y >= btnOKrelay.y && y <= btnOKrelay.y + btnOKrelay.h){
+        if(canPressOK){
+            relaySettingConfirmed = true;
+            digitalWrite(RELAY1_PIN, relay1Status ? LOW : HIGH);
+            digitalWrite(RELAY2_PIN, relay2Status ? LOW : HIGH);
+            relayTimerStart = millis(); // mulai timer auto mode
+        }
+        return;
+    }
+
+    // Tombol STOP → hanya aktif jika OK sudah ditekan
+    if(relaySettingConfirmed &&
+       x >= btnStopRelay.x && x <= btnStopRelay.x + btnStopRelay.w &&
+       y >= btnStopRelay.y && y <= btnStopRelay.y + btnStopRelay.h) {
+
+        // Hentikan auto mode
+        relaySettingConfirmed = false;
+        manualMode = true;
+        selectedHour = 0;
+
+        // Matikan relay
+        if(relay1Status) { digitalWrite(RELAY1_PIN, HIGH); relay1Status = false; }
+        if(relay2Status) { digitalWrite(RELAY2_PIN, HIGH); relay2Status = false; }
+
+        currentPage = MENU;
+        drawUI();
+        return;
+    }
+
+    // Tombol Back
+    if(x >= btnBack.x && x <= btnBack.x + btnBack.w &&
+       y >= btnBack.y && y <= btnBack.y + btnBack.h){
+        currentPage = CONFIG;
+        relaySettingConfirmed = false; // reset
+        drawUI();
+        return;
+    }
+
+break;
+
+  }
+}
+
+
+void loop(){
+  unsigned long now = millis();
+
+  // 1) Periodic sensor read (non-blocking, async style)
+  if (now - lastSensorMillis >= sensorInterval) {
+    lastSensorMillis = now;
+    readSensorsOnce();  // hanya 1 sensor per panggilan
+    if (currentPage == MONITORING) refreshMonitoringDisplay();
+
+    // --- AUTOMATIC RELAY OFF & SAFETY LIMIT ---
+    if (v1 == 0 || i1 > 9.0) {   // sensor1 tegangan 0 atau arus > 10A
+      relay1Status = false;
+      digitalWrite(RELAY1_PIN, HIGH); // relay OFF
+    }
+
+    if (v2 == 0 || i2 > 9.0) {   // sensor2 tegangan 0 atau arus > 10A
+      relay2Status = false;
+      digitalWrite(RELAY2_PIN, HIGH); // relay OFF
+    }
+    if(relaySettingConfirmed){
+        unsigned long elapsed = millis() - relayTimerStart;
+        if(selectedHour > 0 && elapsed >= selectedHour * 1000UL){ // konversi jam ke millis (atau detik jika diubah)
+            // matikan relay
+            if(relay1Status){ digitalWrite(RELAY1_PIN, HIGH); relay1Status = false; }
+            if(relay2Status){ digitalWrite(RELAY2_PIN, HIGH); relay2Status = false; }
+            relaySettingConfirmed = false;
+            selectedHour = 0;
+            manualMode = true;
+            currentPage = MENU;
+            drawUI();  
+        }
+    }
+    // ===== Tambahkan update timer relay =====
+if(currentPage == CONFIG_RELAY && relaySettingConfirmed){
+    unsigned long elapsedSec = (millis() - relayTimerStart) / 1000;
+    String timerText = "Timer: " + String(elapsedSec) + " s";
+
+    tft.setTextDatum(TL_DATUM);
+    tft.setTextColor(TFT_YELLOW, tft.color565(30,30,40)); // teks kuning + bg
+    tft.drawString(timerText, 40, btnRelay2Setting.y + btnRelay2Setting.h + 10, 2);
+}
+
+
+
+  }
+
+  // 2) Web server clients
+  EthernetClient incoming = server.available();
+  if (incoming) {
+    for (int i=0;i<4;i++){
+      if (!clientStates[i].inUse) {
+        clientStates[i].client = incoming;
+        clientStates[i].inUse = true;
+        clientStates[i].request = "";
+        clientStates[i].lastActivity = now;
+        break;
+      }
+    }
+  }
+  processClients();
+
+
+  // 3) Touch handling
+  handleTouchNonBlocking();
+
+  // 4) UI auto refresh
+  if (currentPage == MONITORING && now - lastUIRefresh >= uiInterval) {
+    lastUIRefresh = now;
+    refreshMonitoringDisplay();
+  }
+}
+
+void showDFInfo() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextDatum(TL_DATUM);
+
+  // ===== Judul =====
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.drawString("DF - Parameter Info", 10, 10, 4);  
+  tft.drawLine(10, 35, tft.width()-10, 35, TFT_DARKGREY); 
+
+  // ===== Layout tabel Parameter =====
+  int col1X = 10;
+  int col1W = 60;
+  int col2X = col1X + col1W;
+  int col2W = 230;
+
+  int startY = 45;
+  int rowH = 26;
+  int rows = 8; // header + 7 data
+
+  // Data parameter
+  String param[] = {"V", "I", "P", "PF", "VA", "F", "E"};
+  String desc[]  = {
+    "Tegangan (Volt)",
+    "Arus (Ampere)",
+    "Daya Aktif (Watt)",
+    "Power Factor",
+    "Daya Semu (VA)",
+    "Frekuensi (Hz)",
+    "Energi (kWh)"
+  };
+
+  // ===== Header tabel Parameter =====
+  tft.fillRect(col1X, startY, col1W, rowH, TFT_DARKGREY);
+  tft.fillRect(col2X, startY, col2W, rowH, TFT_DARKGREY);
+
+  tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+  tft.drawCentreString("Param", col1X + col1W/2, startY + 5, 2);
+  tft.drawCentreString("Keterangan", col2X + col2W/2, startY + 5, 2);
+
+  // ===== Isi tabel Parameter =====
+  for (int i = 0; i < 7; i++) {
+    int y = startY + rowH * (i + 1);
+
+    // warna background bergantian
+    uint16_t bgColor = (i % 2 == 0) ? TFT_BLACK : 0x2104; // abu gelap
+    tft.fillRect(col1X, y, col1W, rowH, bgColor);
+    tft.fillRect(col2X, y, col2W, rowH, bgColor);
+
+    // teks param
+    tft.setTextColor(TFT_CYAN, bgColor);
+    tft.drawCentreString(param[i], col1X + col1W/2, y + 5, 2);
+
+    // teks deskripsi
+    tft.setTextColor(TFT_WHITE, bgColor);
+    tft.drawString(desc[i], col2X + 5, y + 5, 2);
+  }
+
+  // Border Parameter
+  tft.drawRoundRect(col1X, startY, col1W + col2W, rowH * rows, 4, TFT_DARKGREY);
+
+  // ===== Tabel Komponen =====
+  int startY2 = startY + rowH * rows + 20;
+  int rows2 = 5; // header + 4 data
+
+  String comp[] = {"Sensor", "Relay", "MCU", "Ethernet"};
+  String compDesc[] = {
+    "PZEM-004T (10A)",
+    "Relay Module 10A",
+    "Arduino Mega 2560",
+    "W5100 Ethernet"
+  };
+
+  // Header tabel Komponen
+  tft.fillRect(col1X, startY2, col1W, rowH, TFT_DARKGREY);
+  tft.fillRect(col2X, startY2, col2W, rowH, TFT_DARKGREY);
+
+  tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+  tft.drawCentreString("Item", col1X + col1W/2, startY2 + 5, 2);
+  tft.drawCentreString("Komponen", col2X + col2W/2, startY2 + 5, 2);
+
+  // Isi tabel Komponen
+  for (int i = 0; i < 4; i++) {
+    int y = startY2 + rowH * (i + 1);
+
+    uint16_t bgColor = (i % 2 == 0) ? TFT_BLACK : 0x2104;
+    tft.fillRect(col1X, y, col1W, rowH, bgColor);
+    tft.fillRect(col2X, y, col2W, rowH, bgColor);
+
+    tft.setTextColor(TFT_ORANGE, bgColor);
+    tft.drawCentreString(comp[i], col1X + col1W/2, y + 5, 2);
+
+    tft.setTextColor(TFT_WHITE, bgColor);
+    tft.drawString(compDesc[i], col2X + 5, y + 5, 2);
+  }
+
+  // Border Komponen
+  tft.drawRoundRect(col1X, startY2, col1W + col2W, rowH * rows2, 4, TFT_DARKGREY);
+
+  // ===== Tombol Back =====
+  btnBack = {10, tft.height()-40, 100, 30};
+  drawButton(btnBack, "Back", TFT_RED);
+}
+
+
+void showIPConfig(){
+  pinMode(SD_CS, OUTPUT);
+  pinMode(ETH_CS, OUTPUT);
+  digitalWrite(ETH_CS, HIGH);       
+
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_WHITE);
+  tft.drawString("IP Configuration:",10,50,2);
+
+  if(!SD.begin(SD_CS)){
+    tft.drawString("SD Card not found!",10,80,2);
+    return;
+  }
+
+  File cfg = SD.open("CONFIG.txt");
+  if(!cfg){
+    tft.drawString("CONFIG.txt not found!",10,80,2);
+    return;
+  }
+
+  int y=80;
+  char buf[64];
+  while(cfg.available()){
+    int len = cfg.readBytesUntil('\n', buf, sizeof(buf)-1);
+    buf[len] = 0; // null terminate
+    tft.drawString(String(buf),10,y,2);
+    y+=20;
+  }
+  cfg.close();
+
+  // tombol back
+  btnBack={10,tft.height()-40,100,30};
+  drawButton(btnBack,"Back",TFT_RED);
+}
